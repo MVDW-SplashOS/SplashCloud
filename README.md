@@ -3,7 +3,7 @@
 The server of SplashOS, one program in one container:
 
 - **the Store for the website**: the catalogue, pictures, reviews and permissions of the apps, in a form a browser can use (`/store/…`);
-- **accounts** (`/api/v1/…`): a SplashOS account, with what its devices share. The apps and pages for it are not finished yet.
+- **accounts** (`/api/v1/…`): a SplashOS account, with what its devices share. The pages and the syncing are `splash-account` in [SplashKit](https://github.com/MVDW-SplashOS/SplashKit).
 
 SplashOS works without any of this. The Store app does not use it.
 
