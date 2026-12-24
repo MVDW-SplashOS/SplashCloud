@@ -1,0 +1,21 @@
+services:
+  splash-cloud:
+    build: .
+    image: splash-cloud
+    container_name: splash-cloud
+    restart: unless-stopped
+    init: true
+    environment:
+      SIGN_UP: ${SIGN_UP:-closed}
+    ports:
+      - "${LISTEN:-127.0.0.1:5814}:8080"
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs: [/tmp, /home/cloud]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 256
+volumes:
+  data:

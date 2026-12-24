@@ -1,0 +1,22 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+      # healthy, and the catalogue comes in
+      - run: |
+          for i in $(seq 60); do curl -sf http://127.0.0.1:5814/store/index.xml -o index.xml && break; sleep 5; done
+          docker compose logs
+          grep -c '<component ' index.xml
