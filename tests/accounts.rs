@@ -157,3 +157,40 @@ async fn files() {
     assert!(!dir.join("files/2").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A device that waits hears of a change at once, and only of its own account.
+#[tokio::test]
+async fn waiting() {
+    use std::time::{Duration, Instant};
+    let s = server(true);
+    let ann = text(&ask(&s, "POST", "/account", "", new("ann@example.org")).await.1["token"]);
+    let bob = text(&ask(&s, "POST", "/account", "", new("bob@example.org")).await.1["token"]);
+    let put = |who: String, c: char| {
+        let s = s.clone();
+        async move { ask(&s, "PUT", &format!("/items/{}", c.to_string().repeat(32)), &who, json!({"base": 0, "data": "x"})).await.0 }
+    };
+    // nothing for a second, also when somebody else is busy
+    let t = Instant::now();
+    let (r, _) = tokio::join!(ask(&s, "GET", "/items?since=0&wait=1", &ann, Value::Null), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        put(bob.clone(), 'a').await
+    });
+    assert_eq!(r.1, json!({"clock": 0, "items": []}));
+    assert!(t.elapsed() >= Duration::from_millis(990));
+    // at once
+    let t = Instant::now();
+    let (r, _) = tokio::join!(ask(&s, "GET", "/items?since=0&wait=20", &ann, Value::Null), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        put(ann.clone(), 'b').await
+    });
+    assert_eq!(r.1["items"].as_array().unwrap().len(), 1);
+    // it was there already
+    assert_eq!(ask(&s, "GET", "/items?since=0&wait=20", &ann, Value::Null).await.1["clock"], 1);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // signed out while it waited
+    let (r, _) = tokio::join!(ask(&s, "GET", "/items?since=1&wait=1", &ann, Value::Null), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ask(&s, "DELETE", "/session", &ann, Value::Null).await
+    });
+    assert_eq!(r.0, 401);
+}

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 const DAY: i64 = 24 * 3600;
@@ -29,6 +29,8 @@ const ITEM: usize = 256 * 1024;
 /// Pictures and the like, each a file on the disk.
 const FILE: usize = 8 << 20;
 const FILES: i64 = 500 << 20;
+/// Seconds: shorter than a proxy waits for an answer.
+const WAIT: u64 = 50;
 
 pub struct Accounts {
     db: Mutex<Connection>,
@@ -36,6 +38,8 @@ pub struct Accounts {
     files: PathBuf,
     sign_up: bool,
     failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// the accounts something changed in, for devices that wait for it
+    news: tokio::sync::broadcast::Sender<i64>,
 }
 
 type Shared = State<Arc<Accounts>>;
@@ -175,6 +179,9 @@ struct PutItem {
 struct Since {
     #[serde(default)]
     since: i64,
+    /// for so many seconds, when nothing changed yet
+    #[serde(default)]
+    wait: u64,
 }
 
 /// Who asks: the account, and the session.
@@ -225,7 +232,7 @@ impl Accounts {
                 size INTEGER NOT NULL, PRIMARY KEY (account, id));
             CREATE INDEX IF NOT EXISTS sessions_of ON sessions (account);",
         )?;
-        Ok(Accounts { db: Mutex::new(db), files: file.with_file_name("files"), sign_up, failures: Default::default() })
+        Ok(Accounts { db: Mutex::new(db), files: file.with_file_name("files"), sign_up, failures: Default::default(), news: tokio::sync::broadcast::channel(256).0 })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -454,13 +461,31 @@ async fn remove_file(State(a): Shared, who: Who, Path(id): Path<String>) -> Answ
     Ok(StatusCode::NO_CONTENT)
 }
 
+impl Accounts {
+    /// Asks for the session again: it may have ended while it waited.
+    fn items(&self, who: &Who, since: i64) -> Answer<(i64, Vec<Item>)> {
+        let db = self.db();
+        let clock: i64 = db.query_row("SELECT a.clock FROM accounts a JOIN sessions s ON s.account = a.id WHERE s.id = ?", [who.session], |r| r.get(0)).optional()?.ok_or(NOBODY)?;
+        let mut q = db.prepare("SELECT id, version, data FROM items WHERE account = ? AND version > ? ORDER BY version")?;
+        let all = q.query_map([who.account, since], |r| Ok(Item { id: r.get(0)?, version: r.get(1)?, data: r.get(2)? }))?.collect::<Result<Vec<_>, _>>()?;
+        Ok((clock, all))
+    }
+}
+
 /// What changed after `since`, and where that ends.
 async fn items(State(a): Shared, who: Who, Query(s): Query<Since>) -> Answer<impl IntoResponse> {
-    let db = a.db();
-    let clock: i64 = db.query_row("SELECT clock FROM accounts WHERE id = ?", [who.account], |r| r.get(0))?;
-    let mut q = db.prepare("SELECT id, version, data FROM items WHERE account = ? AND version > ? ORDER BY version")?;
-    let all = q.query_map([who.account, s.since], |r| Ok(Item { id: r.get(0)?, version: r.get(1)?, data: r.get(2)? }))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(json!({ "clock": clock, "items": all })))
+    // before the first look, or a change in between is missed
+    let mut news = a.news.subscribe();
+    let end = tokio::time::Instant::now() + Duration::from_secs(s.wait.min(WAIT));
+    loop {
+        let (clock, all) = a.items(&who, s.since)?;
+        // (a clock that went back is news too)
+        if clock != s.since || tokio::time::Instant::now() >= end {
+            return Ok(Json(json!({ "clock": clock, "items": all })));
+        }
+        // until it is about this account; missed some: look
+        let _ = tokio::time::timeout_at(end, async { while news.recv().await.is_ok_and(|n| n != who.account) {} }).await;
+    }
 }
 
 async fn put_item(State(a): Shared, who: Who, Path(id): Path<String>, Json(i): Json<PutItem>) -> Answer<impl IntoResponse> {
@@ -484,6 +509,7 @@ async fn put_item(State(a): Shared, who: Who, Path(id): Path<String>, Json(i): J
     let version: i64 = t.query_row("SELECT clock FROM accounts WHERE id = ?", [who.account], |r| r.get(0))?;
     t.execute("INSERT INTO items (account, id, version, data) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET version = excluded.version, data = excluded.data", params![who.account, id, version, i.data])?;
     t.commit()?;
+    let _ = a.news.send(who.account);
     Ok(Json(json!({ "version": version })))
 }
 

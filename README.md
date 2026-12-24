@@ -28,7 +28,7 @@ An account is an email address and a password, or later a passkey. The password 
 1. The device makes a master key of it: Argon2id, with 64 MiB, 3 passes and the hash of `splashos-account:` and the email address as salt.
 2. Two keys follow from that with HKDF. One proves to the server who somebody is, and the server keeps only a hash of it. The other never leaves the device.
 3. The account has a random key of its own, which the server keeps in two locked forms: one opens with the second key, one with the recovery code.
-4. Everything the devices share (linked accounts, settings, the list of apps, "install this there") is an *item*, locked with the key of the account. Its real name is inside as well. Pictures are *files*, locked the same way: at most 8 MB each and 500 MB for an account.
+4. Everything the devices share (linked accounts, settings, the list of apps, "install this there") is an *item*, locked with the key of the account. Its real name is inside as well. Pictures are *files*, locked the same way: at most 8 MB each and 500 MB for an account. A device can wait for the next change (`/items?since=…&wait=25`), so an app that is sent from a phone arrives in seconds.
 
 So the server sees the email address, the names of the devices, when they were there, and how many items and files of what size there are. It cannot read an item or make one. Whoever loses the password and the recovery code and every signed-in device loses the items; nobody can bring them back.
 

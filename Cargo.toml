@@ -8,7 +8,7 @@ repository = "https://github.com/MVDW-SplashOS/SplashCloud"
 
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "process", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "process", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["compression-br", "compression-gzip", "cors", "limit", "set-header"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
