@@ -3,8 +3,9 @@
 //! who somebody is, and the account's own key comes locked with another one.
 //! SplashKit (`splash-account`) is the other side; the README has the whole.
 
-use axum::extract::{Path, Query, State};
-use axum::http::{request::Parts, StatusCode};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, request::Parts, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -21,11 +23,17 @@ use subtle::ConstantTimeEq;
 const DAY: i64 = 24 * 3600;
 /// How long somebody stays signed in without coming back.
 const KEEP: [(&str, i64); 2] = [("computer", 400 * DAY), ("browser", 30 * DAY)];
-const ITEMS: i64 = 1000;
+/// Those that were taken away keep their place, but not for ever.
+const ITEMS: i64 = 5000;
 const ITEM: usize = 256 * 1024;
+/// Pictures and the like, each a file on the disk.
+const FILE: usize = 8 << 20;
+const FILES: i64 = 500 << 20;
 
 pub struct Accounts {
     db: Mutex<Connection>,
+    /// a folder for every account
+    files: PathBuf,
     sign_up: bool,
     failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
@@ -212,9 +220,12 @@ impl Accounts {
             CREATE TABLE IF NOT EXISTS items (
                 account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, id TEXT NOT NULL,
                 version INTEGER NOT NULL, data TEXT, PRIMARY KEY (account, id));
+            CREATE TABLE IF NOT EXISTS files (
+                account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, id TEXT NOT NULL,
+                size INTEGER NOT NULL, PRIMARY KEY (account, id));
             CREATE INDEX IF NOT EXISTS sessions_of ON sessions (account);",
         )?;
-        Ok(Accounts { db: Mutex::new(db), sign_up, failures: Default::default() })
+        Ok(Accounts { db: Mutex::new(db), files: file.with_file_name("files"), sign_up, failures: Default::default() })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -326,6 +337,11 @@ async fn remove(State(a): Shared, who: Who, Json(s): Json<Secrets>) -> Answer<St
     let db = a.db();
     a.proves(&db, who.account, &s.auth, &s.recovery_auth)?;
     db.execute("DELETE FROM accounts WHERE id = ?", [who.account])?;
+    drop(db);
+    match std::fs::remove_dir_all(a.files.join(who.account.to_string())) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("accounts: files of {}: {e}", who.account),
+        _ => {}
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -374,6 +390,70 @@ async fn put_out(State(a): Shared, who: Who, Path(id): Path<i64>) -> Answer<Stat
     }
 }
 
+/// Also the name of a file: only these letters.
+fn is_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+impl Accounts {
+    fn file(&self, who: &Who, id: &str) -> Answer<PathBuf> {
+        if is_id(id) { Ok(self.files.join(who.account.to_string()).join(id)) } else { Err(BAD) }
+    }
+}
+
+fn disk(e: std::io::Error) -> Wrong {
+    eprintln!("files: {e}");
+    Wrong(StatusCode::INTERNAL_SERVER_ERROR, "server")
+}
+
+/// Unreadable like the items, and never changed: another picture is another file.
+async fn put_file(State(a): Shared, who: Who, Path(id): Path<String>, body: Bytes) -> Answer<StatusCode> {
+    let path = a.file(&who, &id)?;
+    let size = body.len() as i64;
+    {
+        // the place is taken before the file is there, so that many at once do not get more
+        let mut db = a.db();
+        let t = db.transaction()?;
+        let others: i64 = t.query_row("SELECT coalesce(sum(size), 0) FROM files WHERE account = ? AND id != ?", params![who.account, id], |r| r.get(0))?;
+        if others + size > FILES {
+            return Err(Wrong(StatusCode::INSUFFICIENT_STORAGE, "full"));
+        }
+        t.execute("INSERT INTO files (account, id, size) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET size = excluded.size", params![who.account, id, size])?;
+        t.commit()?;
+    }
+    let new = path.with_extension(format!("{}.new", &random()[..8]));
+    let kept = async {
+        tokio::fs::create_dir_all(path.parent().expect("it is in a folder")).await?;
+        tokio::fs::write(&new, &body).await?;
+        tokio::fs::rename(&new, &path).await
+    };
+    if let Err(e) = kept.await {
+        let _ = tokio::fs::remove_file(&new).await;
+        if !path.exists() {
+            a.db().execute("DELETE FROM files WHERE account = ? AND id = ?", params![who.account, id])?;
+        }
+        return Err(disk(e));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_file(State(a): Shared, who: Who, Path(id): Path<String>) -> Answer<impl IntoResponse> {
+    match tokio::fs::read(a.file(&who, &id)?).await {
+        Ok(b) => Ok(([(header::CONTENT_TYPE, "application/octet-stream")], b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(GONE),
+        Err(e) => Err(disk(e)),
+    }
+}
+
+async fn remove_file(State(a): Shared, who: Who, Path(id): Path<String>) -> Answer<StatusCode> {
+    match tokio::fs::remove_file(a.file(&who, &id)?).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
+        _ => {}
+    }
+    a.db().execute("DELETE FROM files WHERE account = ? AND id = ?", params![who.account, id])?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// What changed after `since`, and where that ends.
 async fn items(State(a): Shared, who: Who, Query(s): Query<Since>) -> Answer<impl IntoResponse> {
     let db = a.db();
@@ -384,7 +464,7 @@ async fn items(State(a): Shared, who: Who, Query(s): Query<Since>) -> Answer<imp
 }
 
 async fn put_item(State(a): Shared, who: Who, Path(id): Path<String>, Json(i): Json<PutItem>) -> Answer<impl IntoResponse> {
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_id(&id) {
         return Err(BAD);
     }
     if i.data.as_ref().is_some_and(|d| d.len() > ITEM) {
@@ -417,5 +497,6 @@ pub fn routes(a: Arc<Accounts>) -> Router {
         .route("/devices/{id}", delete(put_out))
         .route("/items", get(items))
         .route("/items/{id}", put(put_item))
+        .route("/files/{id}", put(put_file).get(get_file).delete(remove_file).layer(DefaultBodyLimit::max(FILE)))
         .with_state(a)
 }

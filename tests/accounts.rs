@@ -116,3 +116,44 @@ async fn nonsense() {
     }
     assert_eq!(ask(&s, "POST", "/session", "", enter("a@b.c", &key('a'))).await, (429, json!({"error": "wait"})));
 }
+
+/// Files, as they are: not JSON.
+#[tokio::test]
+async fn files() {
+    let dir = std::env::temp_dir().join(format!("splash-cloud-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = app(Arc::new(Accounts::open(&dir.join("accounts.db"), true).unwrap()), Store::new("/nothing".into())).unwrap();
+    let ann = text(&ask(&s, "POST", "/account", "", new("ann@example.org")).await.1["token"]);
+    let bob = text(&ask(&s, "POST", "/account", "", new("bob@example.org")).await.1["token"]);
+    let file = |method: &'static str, id: String, token: String, body: Vec<u8>| {
+        let s = s.clone();
+        async move {
+            let r = Request::builder().method(method).uri(format!("/api/v1/files/{id}")).header("authorization", format!("Bearer {token}")).body(Body::from(body)).unwrap();
+            let r = s.oneshot(r).await.unwrap();
+            (r.status().as_u16(), to_bytes(r.into_body(), 16 << 20).await.unwrap().to_vec())
+        }
+    };
+    let id = "0123456789abcdef".repeat(2);
+    // larger than what goes in an item
+    let picture: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+    assert_eq!(file("PUT", id.clone(), ann.clone(), picture.clone()).await.0, 204);
+    assert_eq!(file("GET", id.clone(), ann.clone(), vec![]).await, (200, picture.clone()));
+    // of nobody else
+    assert_eq!(file("GET", id.clone(), bob.clone(), vec![]).await.0, 404);
+    assert_eq!(file("DELETE", id.clone(), bob.clone(), vec![]).await.0, 204);
+    assert_eq!(file("GET", id.clone(), "x".into(), vec![]).await.0, 401);
+    assert_eq!(file("PUT", "..%2Faccounts.db".into(), ann.clone(), vec![1]).await.0, 400);
+    assert_eq!(file("PUT", id.clone(), ann.clone(), vec![0; (8 << 20) + 1]).await.0, 413);
+    // only so much
+    for i in 0..62 {
+        assert_eq!(file("PUT", format!("{i:032x}"), bob.clone(), vec![0; 8 << 20]).await.0, 204, "{i}");
+    }
+    assert_eq!(file("PUT", format!("{:032x}", 99), bob.clone(), vec![0; 8 << 20]).await.0, 507);
+    assert_eq!(file("DELETE", id.clone(), ann.clone(), vec![]).await.0, 204);
+    assert_eq!(file("GET", id.clone(), ann.clone(), vec![]).await.0, 404);
+    // with the account
+    assert_eq!(std::fs::read_dir(dir.join("files/2")).unwrap().count(), 62);
+    assert_eq!(ask(&s, "DELETE", "/account", &bob, json!({"auth": key('a')})).await.0, 204);
+    assert!(!dir.join("files/2").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
