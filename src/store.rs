@@ -228,7 +228,8 @@ impl Store {
         if let Some(k) = known() {
             return Ok(Some(k));
         }
-        let (plain, rights) = (["remote-info", "splashos", id], ["remote-info", "--show-metadata", "splashos", id]);
+        let from = if self.dir.join("flatpak").exists() { "--user" } else { "--system" };
+        let (plain, rights) = (["remote-info", from, "splashos", id], ["remote-info", from, "--show-metadata", "splashos", id]);
         let (sizes, metadata) = tokio::try_join!(self.flatpak(&plain), self.flatpak(&rights))?;
         let size = |k: &str| sizes.lines().find_map(|l| l.trim().strip_prefix(k)).map_or(0, |v| bytes(v.trim()));
         let all = serde_json::json!({ "download": size("Download:"), "disk": size("Installed:"), "metadata": metadata }).to_string();
