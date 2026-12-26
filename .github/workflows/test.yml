@@ -3,12 +3,22 @@ on:
   push:
     branches: [main]
   pull_request:
+# of the pushes that wait only the newest is tested
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        id: rust
+      # only for this very Cargo.lock, as in the apps
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: target-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --locked
   image:
     runs-on: ubuntu-24.04
